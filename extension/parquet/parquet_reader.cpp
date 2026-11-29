@@ -24,6 +24,7 @@
 #include "reader/variant_column_reader.hpp"
 #include "reader/struct_column_reader.hpp"
 #include "reader/string_column_reader.hpp"
+#include "reader/widening_column_reader.hpp"
 #include "thrift_tools.hpp"
 #include "parquet_prefetch_cost_model.hpp"
 #include "duckdb/common/encryption_state.hpp"
@@ -1039,6 +1040,19 @@ unique_ptr<ColumnReader> ParquetReader::CreateReaderRecursive(ClientContext &con
 	default:
 		throw InternalException("Unsupported ParquetColumnSchemaType");
 	}
+}
+
+unique_ptr<ColumnReader> ParquetReader::TryCreateWideningReader(ClientContext &context, const ColumnIndex &index,
+                                                                const ParquetColumnSchema &schema) const {
+	if (!index.HasChildren() || index.IsPushdownExtract()) {
+		return nullptr;
+	}
+	auto narrowed_schema = WideningColumnReader::NarrowSchema(schema, index.GetChildIndexes());
+	if (!narrowed_schema || narrowed_schema->type == schema.type) {
+		return nullptr;
+	}
+	auto child_reader = CreateReaderRecursive(context, ColumnIndex(index.GetPrimaryIndex()), *narrowed_schema);
+	return make_uniq<WideningColumnReader>(*this, schema, std::move(narrowed_schema), std::move(child_reader));
 }
 
 static bool IsGeometryType(const SchemaElement &s_ele, const ParquetFileMetadataCache &metadata, idx_t depth,
@@ -2564,6 +2578,8 @@ void ParquetReader::InitializeScan(ClientContext &context, ParquetReaderScanStat
 	state.thrift_file_proto = CreateThriftFileProtocol(context, *state.file_handle, state.prefetch_mode,
 	                                                   DetermineAcceptedColumnGap(context, state));
 
+	bool narrowed_nested_read = true;
+	context.TryGetCurrentSetting("parquet_narrowed_nested_read", narrowed_nested_read);
 	state.column_readers.resize(column_indexes.size());
 	for (idx_t i = 0; i < column_indexes.size(); i++) {
 		auto it = expression_map.find(ProjectionIndex(i));
@@ -2596,7 +2612,15 @@ void ParquetReader::InitializeScan(ClientContext &context, ParquetReaderScanStat
 			auto &index = column_indexes[i];
 			auto column_id = index.GetPrimaryIndex();
 			auto &schema = root_schema->children[column_id];
-			auto column_reader = CreateReaderRecursive(context, index, schema);
+			// filters cast the reader of a nested column to its struct/list reader, so those keep the full reader
+			bool has_filter = filters && filters->TryGetFilterByColumnIndex(ProjectionIndex(i));
+			unique_ptr<ColumnReader> column_reader;
+			if (narrowed_nested_read && !has_filter) {
+				column_reader = TryCreateWideningReader(context, index, schema);
+			}
+			if (!column_reader) {
+				column_reader = CreateReaderRecursive(context, index, schema);
+			}
 			state.column_readers[i] = std::move(column_reader);
 		}
 	}

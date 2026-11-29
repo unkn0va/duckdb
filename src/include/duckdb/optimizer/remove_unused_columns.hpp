@@ -109,6 +109,13 @@ protected:
 
 	bool HandleExtractExpression(unique_ptr<Expression> *expression,
 	                             optional_ptr<unique_ptr<Expression>> cast_expression = nullptr);
+	//! Record a struct-extract expression, attaching `leaf_child_columns` at the leaf of the extract path so nested
+	//! sub-field requirements propagate through the extract (nested projection pushdown through UNNEST)
+	bool RecordExtractWithLeafReqs(unique_ptr<Expression> *expression, const vector<ColumnIndex> &leaf_child_columns);
+	//! Forward the sub-field requirements of a projection output onto the column it simply passes through
+	bool RecordPassthroughWithReqs(unique_ptr<Expression> *expression, const vector<ColumnIndex> &reqs);
+	//! Turn off the pushdown-extract rewrite for a column (its recorded paths may be more than one level deep)
+	void DisablePushdownExtract(const ColumnBinding &binding);
 
 	bool HandleStructExtract(unique_ptr<Expression> &expr, optional_ptr<unique_ptr<Expression>> &colref,
 	                         reference<ColumnIndex> &path_ref, vector<ReferencedExtractComponent> &expressions);
@@ -138,11 +145,17 @@ public:
 	RemoveUnusedColumns(RemoveUnusedColumns &parent, bool is_root);
 
 	void VisitOperator(unique_ptr<LogicalOperator> &op) override;
+	//! Prune a rewritten subtree of an already pruned plan: the subtree root counts as fully referenced although the
+	//! operators above it may only use some sub-fields, so keep the sub-field selections below a LIST that the scans
+	//! already have when a column is now referenced in full
+	void KeepScanListChildPaths();
 
 private:
 	Optimizer &optimizer;
 	Binder &binder;
 	ClientContext &context;
+	//! See KeepScanListChildPaths (set on the root pruner)
+	bool keep_scan_list_child_paths = false;
 	//! Whether or not all the columns are referenced. This happens in the case of the root expression (because the
 	//! output implicitly refers all the columns below it)
 	bool everything_referenced;

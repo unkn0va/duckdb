@@ -496,6 +496,9 @@ private:
 
 	unique_ptr<ColumnReader> CreateReaderRecursive(ClientContext &context, const ColumnIndex &index,
 	                                               const ParquetColumnSchema &schema) const;
+	//! A reader that only assembles the selected sub-fields of a nested column (nullptr if not applicable)
+	unique_ptr<ColumnReader> TryCreateWideningReader(ClientContext &context, const ColumnIndex &index,
+	                                                 const ParquetColumnSchema &schema) const;
 	const duckdb_parquet::RowGroup &GetGroup(ParquetReaderScanState &state);
 	uint64_t GetGroupCompressedSize(ParquetReaderScanState &state);
 	idx_t GetGroupOffset(ParquetReaderScanState &state);

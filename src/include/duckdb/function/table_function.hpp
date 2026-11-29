@@ -574,6 +574,9 @@ public:
 	bool sampling_pushdown;
 	//! Whether or not the table function supports late materialization
 	bool late_materialization;
+	//! Whether or not the table function reads only the selected fields of the elements of a LIST column (a projected
+	//! column index with children below a LIST). If not supported these children are removed and the list is read whole
+	bool list_projection_pushdown;
 	TableFunctionReturnType return_type;
 	//! The return type used when this function is invoked through a CALL statement
 	//! By default a CALL returns a query result - functions that only have side effects can use NOTHING instead

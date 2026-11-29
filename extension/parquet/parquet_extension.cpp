@@ -1173,6 +1173,9 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.replacement_scans.emplace_back(ParquetScanReplacement);
 	config.AddExtensionOption("binary_as_string", "In Parquet files, interpret binary data as a string.",
 	                          LogicalType::BOOLEAN, Value(false));
+	config.AddExtensionOption("parquet_narrowed_nested_read",
+	                          "Read nested columns with a sub-field selection through a narrowed reader",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption("parquet_can_have_nan",
 	                          "In Parquet files without a nan_count, assume FLOAT/DOUBLE columns can hold NaN outside "
 	                          "their min/max. The default for the can_have_nan option of Parquet scans.",

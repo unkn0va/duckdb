@@ -15,6 +15,7 @@
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_unnest_expression.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_column_data_get.hpp"
@@ -29,6 +30,7 @@
 #include "duckdb/planner/operator/logical_cte.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_window.hpp"
+#include "duckdb/planner/operator/logical_unnest.hpp"
 #include "duckdb/function/scalar/struct_utils.hpp"
 #include "duckdb/function/scalar/variant_utils.hpp"
 #include "duckdb/function/scalar/nested_functions.hpp"
@@ -513,6 +515,31 @@ static bool IsDuplicateCondition(const vector<JoinCondition> &conditions, const 
 	return false;
 }
 
+void RemoveUnusedColumns::KeepScanListChildPaths() {
+	keep_scan_list_child_paths = true;
+}
+
+//! Whether one of the sub-field paths `child_columns` (of a value of `type`) selects within the elements of a LIST
+static bool SelectsWithinList(const vector<ColumnIndex> &child_columns, const LogicalType &type) {
+	if (child_columns.empty()) {
+		return false;
+	}
+	if (type.id() == LogicalTypeId::LIST) {
+		return true;
+	}
+	if (type.id() != LogicalTypeId::STRUCT) {
+		return false;
+	}
+	auto &child_types = StructType::GetChildTypes(type);
+	for (auto &child : child_columns) {
+		if (child.HasPrimaryIndex() && child.GetPrimaryIndex() < child_types.size() &&
+		    SelectsWithinList(child.GetChildIndexes(), child_types[child.GetPrimaryIndex()].second)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void RemoveUnusedColumns::VisitOperator(unique_ptr<LogicalOperator> &op_ref) {
 	const bool analyze = mode == RemoveUnusedColumnsMode::ANALYZE;
 	auto &op = *op_ref;
@@ -785,7 +812,16 @@ void RemoveUnusedColumns::VisitOperator(unique_ptr<LogicalOperator> &op_ref) {
 			remove.VisitOperator(op.children[0]);
 			return;
 		}
+		// sub-field requirements per output, captured before pruning renumbers the bindings
+		reference_map_t<Expression, vector<ColumnIndex>> output_child_columns;
 		if (!everything_referenced) {
+			for (idx_t i = 0; i < proj.expressions.size(); i++) {
+				auto entry = column_references.find(ColumnBinding(proj.table_index, ProjectionIndex(i)));
+				if (entry != column_references.end() &&
+				    SelectsWithinList(entry->second.child_columns, proj.expressions[i]->GetReturnType())) {
+					output_child_columns.emplace(*proj.expressions[i], entry->second.child_columns);
+				}
+			}
 			CheckPushdownExtract(op);
 			auto old_expression_count = proj.expressions.size();
 			ClearUnusedExpressions(proj.expressions, proj.table_index);
@@ -803,8 +839,45 @@ void RemoveUnusedColumns::VisitOperator(unique_ptr<LogicalOperator> &op_ref) {
 		}
 		// then recurse into the children of this projection
 		RemoveUnusedColumns remove(*this, false);
-		remove.VisitOperatorExpressions(op);
+		for (auto &expr : proj.expressions) {
+			auto entry = output_child_columns.find(*expr);
+			if (entry != output_child_columns.end()) {
+				if (remove.RecordExtractWithLeafReqs(&expr, entry->second) ||
+				    remove.RecordPassthroughWithReqs(&expr, entry->second)) {
+					continue;
+				}
+			}
+			remove.VisitExpression(&expr);
+		}
 		remove.VisitOperator(op.children[0]);
+		return;
+	}
+	case LogicalOperatorType::LOGICAL_UNNEST: {
+		if (everything_referenced) {
+			break;
+		}
+		// push the sub-fields used of each unnested element down onto the list (as list element index 0)
+		auto &unnest = op.Cast<LogicalUnnest>();
+		for (idx_t i = 0; i < unnest.expressions.size(); i++) {
+			auto &expr = unnest.expressions[i];
+			if (expr->GetExpressionClass() != ExpressionClass::BOUND_UNNEST) {
+				VisitExpression(&expr);
+				continue;
+			}
+			auto entry = column_references.find(ColumnBinding(unnest.unnest_index, ProjectionIndex(i)));
+			if (entry == column_references.end() || entry->second.child_columns.empty()) {
+				VisitExpression(&expr);
+				continue;
+			}
+			vector<ColumnIndex> list_child_columns;
+			list_child_columns.emplace_back(idx_t(0), entry->second.child_columns);
+			auto &list_expr = expr->Cast<BoundUnnestExpression>().ChildMutable();
+			if (!RecordPassthroughWithReqs(&list_expr, list_child_columns) &&
+			    !RecordExtractWithLeafReqs(&list_expr, list_child_columns)) {
+				VisitExpression(&expr);
+			}
+		}
+		VisitPrunableChildren(op);
 		return;
 	}
 	case LogicalOperatorType::LOGICAL_INSERT:
@@ -1305,6 +1378,23 @@ void RemoveUnusedColumns::RemoveColumnsFromLogicalColumnDataGet(LogicalColumnDat
 	get.SetColumnIds(std::move(column_ids));
 }
 
+//! Remove the children of `index` that select fields within the elements of a LIST (the list is then read whole)
+static void RemoveListChildIndexes(ColumnIndex &index, const LogicalType &type) {
+	if (type.id() == LogicalTypeId::LIST) {
+		index.GetChildIndexesMutable().clear();
+		return;
+	}
+	if (type.id() != LogicalTypeId::STRUCT) {
+		return;
+	}
+	auto &child_types = StructType::GetChildTypes(type);
+	for (auto &child : index.GetChildIndexesMutable()) {
+		if (child.HasPrimaryIndex() && child.GetPrimaryIndex() < child_types.size()) {
+			RemoveListChildIndexes(child, child_types[child.GetPrimaryIndex()].second);
+		}
+	}
+}
+
 void RemoveUnusedColumns::RemoveColumnsFromLogicalGet(LogicalGet &get, unique_ptr<LogicalOperator> &op_ref) {
 	D_ASSERT(mode == RemoveUnusedColumnsMode::APPLY);
 	if (everything_referenced) {
@@ -1402,6 +1492,14 @@ void RemoveUnusedColumns::RemoveColumnsFromLogicalGet(LogicalGet &get, unique_pt
 				new_column_ids.emplace_back(logical_column_id);
 			} else {
 				ColumnIndex new_index(logical_column_id.GetPrimaryIndex(), entry->second.child_columns);
+				if (root.keep_scan_list_child_paths && entry->second.child_columns.empty() &&
+				    SelectsWithinList(logical_column_id.GetChildIndexes(), column_type)) {
+					// the full reference comes from the subtree root: keep the selection of the earlier pass
+					new_index = logical_column_id;
+				}
+				if (!get.function.list_projection_pushdown) {
+					RemoveListChildIndexes(new_index, column_type);
+				}
 				new_column_ids.emplace_back(std::move(new_index));
 			}
 			continue;
@@ -1716,6 +1814,51 @@ static ColumnBinding ColRefBinding(const unique_ptr<Expression> &col) {
 	return col->Cast<BoundColumnRefExpression>().Binding();
 }
 
+bool BaseColumnPruner::RecordExtractWithLeafReqs(unique_ptr<Expression> *expression,
+                                                 const vector<ColumnIndex> &leaf_child_columns) {
+	optional_ptr<unique_ptr<Expression>> colref;
+	vector<ReferencedExtractComponent> expressions;
+	ColumnIndex path(0);
+	reference<ColumnIndex> path_ref(path);
+	if (!HandleExtractRecursive(*expression, colref, path_ref, expressions)) {
+		return false;
+	}
+	// e.g. x.comments whose output needs {element.author} records x.comments.element.author
+	for (auto &child_column : leaf_child_columns) {
+		path_ref.get().AddChildIndex(child_column);
+	}
+	// no struct extract is recorded, so the (single-level) pushdown-extract rewrite does not apply
+	AddBinding(*colref, path.GetChildIndex(0));
+	DisablePushdownExtract(ColRefBinding(*colref));
+	return true;
+}
+
+bool BaseColumnPruner::RecordPassthroughWithReqs(unique_ptr<Expression> *expression, const vector<ColumnIndex> &reqs) {
+	auto &expr = *expression;
+	if (expr->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+		return false;
+	}
+	if (reqs.empty()) {
+		return false;
+	}
+	// register the slot of the column reference once, then merge the remaining requirements into it
+	AddBinding(expr, reqs[0]);
+	auto &column = column_references.find(ColRefBinding(expr))->second;
+	for (idx_t i = 1; i < reqs.size(); i++) {
+		auto req = reqs[i];
+		MergeChildColumns(column.child_columns, req);
+	}
+	DisablePushdownExtract(ColRefBinding(expr));
+	return true;
+}
+
+void BaseColumnPruner::DisablePushdownExtract(const ColumnBinding &binding) {
+	auto entry = column_references.find(binding);
+	if (entry != column_references.end()) {
+		entry->second.supports_pushdown_extract = PushdownExtractSupport::DISABLED;
+	}
+}
+
 void BaseColumnPruner::MergeChildColumns(vector<ColumnIndex> &current_child_columns, ColumnIndex &new_child_column) {
 	if (current_child_columns.empty()) {
 		// there's already a reference to the full column - we can't extract only a subfield
@@ -1746,9 +1889,10 @@ void BaseColumnPruner::MergeChildColumns(vector<ColumnIndex> &current_child_colu
 			// new child is a reference to a full column - clear any existing bindings (if any)
 			nested_child_columns.clear();
 		} else {
-			// new child has a sub-reference - merge recursively
-			D_ASSERT(new_child_column.ChildIndexCount() == 1);
-			MergeChildColumns(nested_child_columns, new_child_column.GetChildIndex(0));
+			// new child has sub-references (possibly several siblings) - merge each recursively
+			for (auto &new_grandchild : new_child_column.GetChildIndexesMutable()) {
+				MergeChildColumns(nested_child_columns, new_grandchild);
+			}
 		}
 		return;
 	}

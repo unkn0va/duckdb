@@ -635,6 +635,11 @@ static ColumnMapResult MapColumnToLocal(ClientContext &context, const MultiFileC
 		// Map directly when no child remapping is needed or the source requires a scalar cast.
 		result.column_map = Value(local_column.name);
 		result.column_index = make_uniq<ColumnIndex>(global_index.RemapRootIndex(local_idx.GetIndex()));
+		if (global_column.type.id() == LogicalTypeId::LIST && local_column.type != global_column.type) {
+			// a sub-field selection of the elements addresses the fields of the global type: it only applies to a
+			// file of that same type, any other file reads the whole list and casts it
+			result.column_index->GetChildIndexesMutable().clear();
+		}
 		result.mapping = std::move(mapping);
 		result.local_column = local_column;
 		return result;
