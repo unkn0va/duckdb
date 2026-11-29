@@ -458,3 +458,85 @@ query II
 EXPLAIN SELECT s.k, UNNEST(s.inner).q FROM (FROM '{TEST_DIR}/lm_test.parquet' LIMIT 51)
 ----
 physical_plan	<REGEX>:.*file_row_number = file_row_number.*s\.inner\.q.*
+
+# ---- known limitation: Top-N or LIMIT+OFFSET (LIMIT <= late_materialization_max_rows) on a struct field ----
+# With the list sub-field selection below, the struct stays one scan column, so the limit needs every scan column and
+# late materialization is not used (main uses it here). The struct is read once with only s.k and s.inner.q, and the
+# results are the same as main. If late materialization is extended to struct fields, these are the reference results.
+
+query II rowsort
+SELECT s.k AS k, UNNEST(s.inner).q AS q FROM (FROM '{TEST_DIR}/lm_test.parquet' ORDER BY s.k DESC LIMIT 10)
+----
+190	q190_0
+191	q191_0
+191	q191_1
+193	q193_0
+194	q194_0
+194	q194_1
+196	q196_0
+197	q197_0
+197	q197_1
+199	q199_0
+
+query II rowsort
+SELECT s.k AS k, UNNEST(s.inner).q AS q FROM (FROM '{TEST_DIR}/lm_test.parquet' WHERE s.k % 3 = 1 ORDER BY s.k DESC LIMIT 10)
+----
+172	q172_0
+175	q175_0
+178	q178_0
+181	q181_0
+184	q184_0
+187	q187_0
+190	q190_0
+193	q193_0
+196	q196_0
+199	q199_0
+
+# a filter on a struct field with a top-level sort key
+query II rowsort
+SELECT id, UNNEST(s.inner).q AS q FROM (FROM '{TEST_DIR}/lm_test.parquet' WHERE s.big LIKE '%7' ORDER BY id DESC LIMIT 10)
+----
+107	q107_0
+107	q107_1
+127	q127_0
+137	q137_0
+137	q137_1
+157	q157_0
+167	q167_0
+167	q167_1
+187	q187_0
+197	q197_0
+197	q197_1
+
+# a small LIMIT with OFFSET and a filter on a struct field (no ORDER BY) goes through the same check
+query II rowsort
+SELECT s.k AS k, UNNEST(s.inner).q AS q FROM (FROM '{TEST_DIR}/lm_test.parquet' WHERE s.k % 3 = 1 LIMIT 10 OFFSET 5)
+----
+16	q16_0
+19	q19_0
+22	q22_0
+25	q25_0
+28	q28_0
+31	q31_0
+34	q34_0
+37	q37_0
+40	q40_0
+43	q43_0
+
+# another struct field selected as well
+query IIIII
+SELECT count(*), sum(k), max(big), min(q), max(q) FROM (SELECT s.k AS k, s.big AS big, UNNEST(s.inner).q AS q FROM (FROM '{TEST_DIR}/lm_test.parquet' ORDER BY s.k DESC LIMIT 10))
+----
+10	1942	xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx199	q190_0	q199_0
+
+# the whole struct selected as well: main does not use late materialization here either
+query IIII
+SELECT count(*), sum(k), min(s::VARCHAR), max(q) FROM (SELECT s.k AS k, s, UNNEST(s.inner).q AS q FROM (FROM '{TEST_DIR}/lm_test.parquet' ORDER BY s.k DESC LIMIT 10))
+----
+10	1942	{'k': 190, 'inner': [{'p': 0, 'q': q190_0}], 'big': xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx190}	q199_0
+
+# the scan still selects only the needed list sub-field
+query II
+EXPLAIN SELECT s.k, UNNEST(s.inner).q FROM (FROM '{TEST_DIR}/lm_test.parquet' ORDER BY s.k DESC LIMIT 10)
+----
+physical_plan	<REGEX>:.*s\.inner\.q.*
