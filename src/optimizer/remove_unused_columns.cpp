@@ -540,6 +540,71 @@ static bool SelectsWithinList(const vector<ColumnIndex> &child_columns, const Lo
 	return false;
 }
 
+//! The column that `expr` reads, if it reads exactly one
+static optional_ptr<const BoundColumnRefExpression> SingleColumnRef(const Expression &expr) {
+	optional_ptr<const BoundColumnRefExpression> result;
+	bool several = false;
+	ExpressionIterator::VisitExpression<BoundColumnRefExpression>(expr, [&](const BoundColumnRefExpression &colref) {
+		if (result && result->Binding() != colref.Binding()) {
+			several = true;
+		}
+		result = &colref;
+	});
+	return several ? nullptr : result;
+}
+
+//! The operator in the subtree `op` that creates the bindings of `table_index`
+static optional_ptr<LogicalOperator> FindBindingSource(LogicalOperator &op, TableIndex table_index) {
+	for (auto &index : op.GetTableIndex()) {
+		if (index == table_index) {
+			return &op;
+		}
+	}
+	for (auto &child : op.children) {
+		auto source = FindBindingSource(*child, table_index);
+		if (source) {
+			return source;
+		}
+	}
+	return nullptr;
+}
+
+//! Whether the column that `expr` reads (bound in the subtree `op`) comes, through projections and UNNESTs, from a
+//! scan that prunes the children below a LIST. Only then is a sub-field selection below a LIST recorded; other scans
+//! keep the pushdown-extract columns they support.
+static bool ReadsFromListPruningScan(const Expression &expr, LogicalOperator &op) {
+	auto colref = SingleColumnRef(expr);
+	if (!colref) {
+		return false;
+	}
+	auto &binding = colref->Binding();
+	auto source = FindBindingSource(op, binding.table_index);
+	if (!source) {
+		return false;
+	}
+	auto column = binding.column_index.GetIndex();
+	switch (source->type) {
+	case LogicalOperatorType::LOGICAL_GET:
+		return source->Cast<LogicalGet>().function.list_projection_pushdown;
+	case LogicalOperatorType::LOGICAL_PROJECTION: {
+		auto &proj = source->Cast<LogicalProjection>();
+		return column < proj.expressions.size() &&
+		       ReadsFromListPruningScan(*proj.expressions[column], *proj.children[0]);
+	}
+	case LogicalOperatorType::LOGICAL_UNNEST: {
+		auto &unnest = source->Cast<LogicalUnnest>();
+		if (column >= unnest.expressions.size() ||
+		    unnest.expressions[column]->GetExpressionClass() != ExpressionClass::BOUND_UNNEST) {
+			return false;
+		}
+		auto &list_expr = unnest.expressions[column]->Cast<BoundUnnestExpression>().Child();
+		return ReadsFromListPruningScan(*list_expr, *unnest.children[0]);
+	}
+	default:
+		return false;
+	}
+}
+
 void RemoveUnusedColumns::VisitOperator(unique_ptr<LogicalOperator> &op_ref) {
 	const bool analyze = mode == RemoveUnusedColumnsMode::ANALYZE;
 	auto &op = *op_ref;
@@ -841,7 +906,7 @@ void RemoveUnusedColumns::VisitOperator(unique_ptr<LogicalOperator> &op_ref) {
 		RemoveUnusedColumns remove(*this, false);
 		for (auto &expr : proj.expressions) {
 			auto entry = output_child_columns.find(*expr);
-			if (entry != output_child_columns.end()) {
+			if (entry != output_child_columns.end() && ReadsFromListPruningScan(*expr, *op.children[0])) {
 				if (remove.RecordExtractWithLeafReqs(&expr, entry->second) ||
 				    remove.RecordPassthroughWithReqs(&expr, entry->second)) {
 					continue;
@@ -865,13 +930,14 @@ void RemoveUnusedColumns::VisitOperator(unique_ptr<LogicalOperator> &op_ref) {
 				continue;
 			}
 			auto entry = column_references.find(ColumnBinding(unnest.unnest_index, ProjectionIndex(i)));
-			if (entry == column_references.end() || entry->second.child_columns.empty()) {
+			auto &list_expr = expr->Cast<BoundUnnestExpression>().ChildMutable();
+			if (entry == column_references.end() || entry->second.child_columns.empty() ||
+			    !ReadsFromListPruningScan(*list_expr, *op.children[0])) {
 				VisitExpression(&expr);
 				continue;
 			}
 			vector<ColumnIndex> list_child_columns;
 			list_child_columns.emplace_back(idx_t(0), entry->second.child_columns);
-			auto &list_expr = expr->Cast<BoundUnnestExpression>().ChildMutable();
 			if (!RecordPassthroughWithReqs(&list_expr, list_child_columns) &&
 			    !RecordExtractWithLeafReqs(&list_expr, list_child_columns)) {
 				VisitExpression(&expr);

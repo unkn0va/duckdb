@@ -540,3 +540,127 @@ query II
 EXPLAIN SELECT s.k, UNNEST(s.inner).q FROM (FROM '{TEST_DIR}/lm_test.parquet' ORDER BY s.k DESC LIMIT 10)
 ----
 physical_plan	<REGEX>:.*s\.inner\.q.*
+
+# ---- scans that cannot prune below a LIST keep their per-field scan columns ----
+# DuckDB tables read a list whole, so no sub-field selection below the list is recorded for them, and the struct fields
+# stay separate scan columns as on main: late materialization and the Top-N filter on s.k work here.
+
+statement ok
+CREATE TABLE native_lm AS FROM '{TEST_DIR}/lm_test.parquet'
+
+query II rowsort
+SELECT s.k AS k, UNNEST(s.inner).q AS q FROM (FROM native_lm ORDER BY s.k DESC LIMIT 10)
+----
+190	q190_0
+191	q191_0
+191	q191_1
+193	q193_0
+194	q194_0
+194	q194_1
+196	q196_0
+197	q197_0
+197	q197_1
+199	q199_0
+
+query II rowsort
+SELECT s.k AS k, UNNEST(s.inner).q AS q FROM (FROM native_lm WHERE s.k % 3 = 1 LIMIT 10 OFFSET 5)
+----
+16	q16_0
+19	q19_0
+22	q22_0
+25	q25_0
+28	q28_0
+31	q31_0
+34	q34_0
+37	q37_0
+40	q40_0
+43	q43_0
+
+query III
+SELECT count(*), sum(k), max(q) FROM (SELECT s.k AS k, UNNEST(s.inner).q AS q FROM (FROM native_lm ORDER BY s.k DESC LIMIT 1000))
+----
+199	19834	q98_1
+
+query III
+SELECT count(*), sum(k), max(q) FROM (SELECT s.k AS k, UNNEST(s.inner).q AS q FROM (FROM native_lm LIMIT 51))
+----
+51	1309	q8_1
+
+query II
+EXPLAIN SELECT s.k, UNNEST(s.inner).q FROM (FROM native_lm ORDER BY s.k DESC LIMIT 10)
+----
+physical_plan	<REGEX>:.*rowid = rowid.*
+
+query II
+EXPLAIN SELECT s.k, UNNEST(s.inner).q FROM (FROM native_lm ORDER BY s.k DESC LIMIT 1000)
+----
+physical_plan	<REGEX>:.*Dynamic Filter \(s\.k\).*
+
+# a Parquet file and a DuckDB table in one query: each scan is decided on its own
+query III rowsort
+SELECT p.k, p.q, n.q FROM (SELECT s.k AS k, UNNEST(s.inner).q AS q FROM '{TEST_DIR}/lm_test.parquet') p JOIN (SELECT s.k AS k, UNNEST(s.inner).q AS q FROM native_lm) n ON p.k = n.k AND p.q = n.q WHERE p.k >= 190
+----
+190	q190_0	q190_0
+191	q191_0	q191_0
+191	q191_1	q191_1
+193	q193_0	q193_0
+194	q194_0	q194_0
+194	q194_1	q194_1
+196	q196_0	q196_0
+197	q197_0	q197_0
+197	q197_1	q197_1
+199	q199_0	q199_0
+
+query III rowsort
+SELECT p.k, p.q, n.p FROM (SELECT s.k AS k, UNNEST(s.inner).q AS q FROM (FROM '{TEST_DIR}/lm_test.parquet' ORDER BY s.k DESC LIMIT 10)) p JOIN (SELECT s.k AS k, UNNEST(s.inner).p AS p FROM (FROM native_lm ORDER BY s.k DESC LIMIT 10)) n ON p.k = n.k
+----
+190	q190_0	0
+191	q191_0	0
+191	q191_0	1
+191	q191_1	0
+191	q191_1	1
+193	q193_0	0
+194	q194_0	0
+194	q194_0	1
+194	q194_1	0
+194	q194_1	1
+196	q196_0	0
+197	q197_0	0
+197	q197_0	1
+197	q197_1	0
+197	q197_1	1
+199	q199_0	0
+
+# UNNEST above a join: the lookup passes the join, the Parquet scan selects s.inner.q, the DuckDB table s.inner
+query IIII
+SELECT count(*), sum(k), max(q), sum(p) FROM (SELECT a.s.k AS k, UNNEST(a.s.inner).q AS q, UNNEST(b.s.inner).p AS p FROM '{TEST_DIR}/lm_test.parquet' a JOIN native_lm b USING (id))
+----
+199	19834	q98_1	66
+
+query II
+EXPLAIN SELECT a.s.k, UNNEST(a.s.inner).q, UNNEST(b.s.inner).p FROM '{TEST_DIR}/lm_test.parquet' a JOIN native_lm b USING (id)
+----
+physical_plan	<REGEX>:.*s\.inner\.q.*
+
+# UNION ALL of a Parquet file and a DuckDB table, below and above the UNNEST
+query III
+SELECT count(*), sum(k), max(q) FROM (SELECT x.k AS k, UNNEST(x.inner).q AS q FROM (SELECT s AS x FROM '{TEST_DIR}/lm_test.parquet' UNION ALL SELECT s FROM native_lm))
+----
+398	39668	q98_1
+
+query III
+SELECT count(*), sum(k), max(q) FROM (SELECT s.k AS k, UNNEST(s.inner).q AS q FROM '{TEST_DIR}/lm_test.parquet' UNION ALL SELECT s.k, UNNEST(s.inner).q FROM native_lm)
+----
+398	39668	q98_1
+
+# the same struct column reached through a projection (scan found) and through a window result (scan not found):
+# the sub-field selection and the full reference are merged on the scan column, which is then read whole
+query IIIII
+SELECT count(*), count(a), count(b), max(a), sum(b) FROM (SELECT UNNEST(x.inner).q AS a, UNNEST(w.inner).p AS b FROM (SELECT s AS x, lag(s) OVER (ORDER BY id) AS w FROM '{TEST_DIR}/lm_test.parquet'))
+----
+331	199	198	q98_1	66
+
+query IIIII
+SELECT count(*), count(a), count(b), max(a), sum(b) FROM (SELECT UNNEST(x.inner).q AS a, UNNEST(w.inner).p AS b FROM (SELECT s AS x, lag(s) OVER (ORDER BY id) AS w FROM native_lm))
+----
+331	199	198	q98_1	66
