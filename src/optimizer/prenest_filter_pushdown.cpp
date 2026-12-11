@@ -1,6 +1,7 @@
 #include "duckdb/optimizer/prenest_filter_pushdown.hpp"
 
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/function/scalar/prenest_guard.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/optimizer/remove_unused_columns.hpp"
 #include "duckdb/planner/column_binding_map.hpp"
@@ -366,7 +367,8 @@ vector<PrenestPathEntry> ParsePath(const string &rendered) {
 //===--------------------------------------------------------------------===//
 class PrenestFilterExtractor {
 public:
-	explicit PrenestFilterExtractor(ClientContext &context_p) : context(context_p) {
+	PrenestFilterExtractor(ClientContext &context_p, bool guard_enabled_p)
+	    : context(context_p), guard_enabled(guard_enabled_p) {
 	}
 
 	PrenestPushdownStats Run(unique_ptr<LogicalOperator> &plan) {
@@ -376,6 +378,7 @@ public:
 		AbsorbAtScan(plan);
 		RollUp(plan);
 		StripLeftovers(plan);
+		UnwrapUnarmedGuards(*plan);
 		return stats;
 	}
 
@@ -472,7 +475,16 @@ private:
 					stats.binders_not_formable++;
 					continue;
 				}
-				formed.push_back(make_uniq<BoundComprehensionExpression>(source, std::move(flat)));
+				auto comprehension = make_uniq<BoundComprehensionExpression>(source, std::move(flat));
+				if (guard_enabled) {
+					// The binder stays in this Filter (see below), but guarded: if the comprehension
+					// becomes a spec at the scan and every reader applies it, the Filter has nothing
+					// left to drop and skips the evaluation. Unarmed guards are unwrapped at the end.
+					auto guard = make_shared_ptr<PrenestGuard>();
+					comprehension->guard = guard;
+					op->expressions[i] = PrenestGuardExpression::Wrap(std::move(op->expressions[i]), guard);
+				}
+				formed.push_back(std::move(comprehension));
 				stats.comprehensions_formed++;
 			}
 		} else {
@@ -813,6 +825,9 @@ private:
 				// A copy: the comprehension - and the plan holding it - is gone by the time a
 				// reader runs.
 				entry.predicates.push_back(innermost.predicate->Copy());
+				if (innermost.guard) {
+					entry.spec.guards.push_back(innermost.guard);
+				}
 			}
 			if (entry.predicates.empty()) {
 				continue;
@@ -852,6 +867,14 @@ private:
 		}
 		if (!get.bind_data->TrySetPrenestFilter(specs)) {
 			return false;
+		}
+		// Only now are the readers asked to apply these predicates, so only now may the Filters
+		// that still hold them skip them (while no reader reports a fallback).
+		for (auto &spec : specs) {
+			for (auto &guard : spec.guards) {
+				guard->armed = true;
+				stats.guards_armed++;
+			}
 		}
 		stats.absorbed_at_scan++;
 		stats.specs_pushed += specs.size();
@@ -1142,10 +1165,30 @@ private:
 		}
 	}
 
+	//===------------------------------------------------------------------===//
+	// Pass 5 - a guard whose comprehension did not become a spec can never hold; give its
+	// Filter back the plain predicate
+	//===------------------------------------------------------------------===//
+	static void UnwrapUnarmedGuards(LogicalOperator &op) {
+		for (auto &child : op.children) {
+			UnwrapUnarmedGuards(*child);
+		}
+		if (op.type != LogicalOperatorType::LOGICAL_FILTER) {
+			return;
+		}
+		for (auto &expr : op.expressions) {
+			auto guard = PrenestGuardExpression::Match(*expr);
+			if (guard && !guard->armed) {
+				expr = PrenestGuardExpression::Unwrap(std::move(expr));
+			}
+		}
+	}
+
 private:
 	static constexpr idx_t MAX_RESOLVE_DEPTH = 64;
 
 	ClientContext &context;
+	bool guard_enabled;
 	optional_ptr<LogicalOperator> root;
 	unordered_map<idx_t, optional_ptr<LogicalOperator>> operators;
 	unordered_set<idx_t> ambiguous;
@@ -1169,6 +1212,7 @@ void PrenestPushdownTotals::Add(const PrenestPushdownStats &run) {
 	rolled_up += run.rolled_up;
 	refused_list_read_elsewhere += run.refused_list_read_elsewhere;
 	dropped += run.dropped;
+	guards_armed += run.guards_armed;
 }
 
 void PrenestPushdownTotals::Reset() {
@@ -1181,6 +1225,7 @@ void PrenestPushdownTotals::Reset() {
 	rolled_up = 0;
 	refused_list_read_elsewhere = 0;
 	dropped = 0;
+	guards_armed = 0;
 }
 
 idx_t PrenestPushdownTotals::Get(const string &name) const {
@@ -1211,6 +1256,9 @@ idx_t PrenestPushdownTotals::Get(const string &name) const {
 	if (name == "dropped") {
 		return dropped.load();
 	}
+	if (name == "guards_armed") {
+		return guards_armed.load();
+	}
 	throw InvalidInputException("unknown prenest optimizer counter \"%s\"", name);
 }
 
@@ -1223,7 +1271,10 @@ void PrenestFilterPushdown::Optimize(unique_ptr<LogicalOperator> &plan) {
 	if (enabled.IsNull() || !BooleanValue::Get(enabled)) {
 		return;
 	}
-	PrenestFilterExtractor extractor(context);
+	Value guard_setting;
+	bool guard_enabled = context.TryGetCurrentSetting("parquet_prenest_guard", guard_setting) &&
+	                     !guard_setting.IsNull() && BooleanValue::Get(guard_setting);
+	PrenestFilterExtractor extractor(context, guard_enabled);
 	PrenestPushdownTotals::GetTotals().Add(extractor.Run(plan));
 }
 

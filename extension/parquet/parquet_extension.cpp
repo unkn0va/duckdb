@@ -993,6 +993,18 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "PROBE: element-level predicate applied during list assembly, as "
 	                          "\"<list_name>: <field> <op> <value> AND ...\". Empty disables it.",
 	                          LogicalType::VARCHAR, Value(""));
+	config.AddExtensionOption("parquet_prenest_guard",
+	                          "PROBE: let the Filter above an UNNEST skip a predicate that every reader has already "
+	                          "applied before nesting (it is still evaluated for rows of any reader that fell back).",
+	                          LogicalType::BOOLEAN, Value(true));
+	config.AddExtensionOption("parquet_prenest_debug_refuse",
+	                          "PROBE (tests): readers of files whose name contains this string do not install the "
+	                          "pre-nest filter (empty = off).",
+	                          LogicalType::VARCHAR, Value(""));
+	config.AddExtensionOption("parquet_prenest_debug_fail_after",
+	                          "PROBE (tests): a pre-nest filter gives up after this many batches, as if its predicate "
+	                          "threw (0 = never).",
+	                          LogicalType::UBIGINT, Value::UBIGINT(0));
 	config.AddExtensionOption("parquet_prenest_auto",
 	                          "PROBE: automatically extract element-level pre-nest predicates from the query "
 	                          "instead of taking them from parquet_prenest_filter.",

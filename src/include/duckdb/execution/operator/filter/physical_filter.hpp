@@ -10,6 +10,7 @@
 
 #include "duckdb/execution/physical_operator.hpp"
 #include "duckdb/planner/expression.hpp"
+#include "duckdb/planner/filter/prenest_filter_spec.hpp"
 
 namespace duckdb {
 
@@ -26,6 +27,11 @@ public:
 
 	//! The filter expression
 	unique_ptr<Expression> expression;
+	//! PROBE (pre-nest): conjuncts the optimizer wrapped in a PrenestGuard. `expression` holds them
+	//! unwrapped, as if no guard existed; while every guard holds, only `unguarded_expression` - the
+	//! other conjuncts, null when there are none - is evaluated.
+	vector<shared_ptr<PrenestGuard>> prenest_guards;
+	unique_ptr<Expression> unguarded_expression;
 
 public:
 	unique_ptr<OperatorState> GetOperatorState(ExecutionContext &context) const override;
@@ -35,6 +41,9 @@ public:
 	}
 
 	InsertionOrderPreservingMap<string> ParamsToString() const override;
+
+private:
+	static unique_ptr<Expression> CombineConjuncts(vector<unique_ptr<Expression>> conjuncts);
 
 protected:
 	OperatorResultType ExecuteInternal(ExecutionContext &context, DataChunk &input, DataChunk &chunk,

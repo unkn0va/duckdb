@@ -879,8 +879,25 @@ unique_ptr<ColumnReader> ParquetReader::CreateReaderRecursive(ClientContext &con
 			if (children[0] && !prenest.by_path.empty()) {
 				prenest_filter = TryBuildPrenestFilter(context, prenest, path, schema, *children[0]);
 			}
+			if (prenest_filter) {
+				// PROBE (tests): make a reader refuse, or give up part-way, so that the fallback
+				// paths of PrenestGuard can be exercised deterministically
+				Value refuse;
+				if (context.TryGetCurrentSetting("parquet_prenest_debug_refuse", refuse) && !refuse.IsNull() &&
+				    !refuse.ToString().empty() && StringUtil::Contains(GetFileName(), refuse.ToString())) {
+					prenest_filter.reset();
+				}
+			}
+			if (prenest_filter) {
+				Value fail_after;
+				if (context.TryGetCurrentSetting("parquet_prenest_debug_fail_after", fail_after) &&
+				    !fail_after.IsNull()) {
+					prenest_filter->debug_fail_after = UBigIntValue::Get(fail_after.DefaultCastAs(LogicalType::UBIGINT));
+				}
+			}
 			auto list_reader = make_uniq<ListColumnReader>(*this, schema, std::move(children[0]));
 			if (prenest_filter) {
+				prenest.installed.insert(path);
 				list_reader->SetPrenestFilter(std::move(prenest_filter));
 			}
 			return std::move(list_reader);
@@ -912,6 +929,17 @@ unique_ptr<ColumnReader> ParquetReader::CreateReaderRecursive(ClientContext &con
 unique_ptr<ColumnReader> ParquetReader::CreateReader(ClientContext &context) {
 	auto prenest = BuildPrenestPlan(context);
 	auto ret = CreateReaderRecursive(context, column_indexes, *root_schema, string(), prenest);
+	// One place that decides whether this reader applies each injected spec, whatever the reason
+	// it might not (list absent or ambiguous in this file, Bind or remap refused, ...): a spec
+	// whose list did not get a PrenestFilter tells its guards before any row is read.
+	for (auto &spec : parquet_options.prenest_filters) {
+		if (spec.guards.empty() || prenest.installed.find(spec.list_path) != prenest.installed.end()) {
+			continue;
+		}
+		for (auto &guard : spec.guards) {
+			guard->ReportFallback();
+		}
+	}
 	if (ret->Type().id() != LogicalTypeId::STRUCT) {
 		throw InternalException("Root element of Parquet file must be a struct");
 	}

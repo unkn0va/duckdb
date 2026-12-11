@@ -43,6 +43,9 @@ struct ParquetReadGlobalState : public GlobalTableFunctionState {
 	idx_t batch_index;
 	//! (Optional) pointer to physical operator performing the scan
 	optional_ptr<const PhysicalOperator> op;
+	//! Every PrenestGuard the optimizer attached to this scan's specs. A reader that does not
+	//! carry one of them in its own specs cannot have applied it (see TryInitializeScan).
+	vector<shared_ptr<PrenestGuard>> prenest_guards;
 };
 
 struct ParquetReadLocalState : public LocalTableFunctionState {
@@ -572,9 +575,19 @@ shared_ptr<BaseUnionData> ParquetReader::GetUnionData(idx_t file_idx) {
 	return std::move(result);
 }
 
-unique_ptr<GlobalTableFunctionState> ParquetMultiFileInfo::InitializeGlobalState(ClientContext &, MultiFileBindData &,
+unique_ptr<GlobalTableFunctionState> ParquetMultiFileInfo::InitializeGlobalState(ClientContext &,
+                                                                                 MultiFileBindData &multi_file_data,
                                                                                  MultiFileGlobalState &global_state) {
-	return make_uniq<ParquetReadGlobalState>(global_state.op);
+	auto result = make_uniq<ParquetReadGlobalState>(global_state.op);
+	if (multi_file_data.bind_data) {
+		auto &bind_data = multi_file_data.bind_data->Cast<ParquetReadBindData>();
+		for (auto &spec : bind_data.GetParquetOptions().prenest_filters) {
+			for (auto &guard : spec.guards) {
+				result->prenest_guards.push_back(guard);
+			}
+		}
+	}
+	return std::move(result);
 }
 
 unique_ptr<LocalTableFunctionState> ParquetMultiFileInfo::InitializeLocalState(ExecutionContext &,
@@ -590,7 +603,21 @@ bool ParquetReader::TryInitializeScan(ClientContext &context, GlobalTableFunctio
 		// scanned all row groups in this file
 		return false;
 	}
-	// The current reader has rowgroups left to be scanned
+	// The current reader has rowgroups left to be scanned.
+	// A guard only holds while every reader applies its predicate, so a reader that was never handed
+	// the spec (whatever path created it) must report that itself, before it reads a row. Whether a
+	// reader that does carry the spec also applied it is decided in CreateReader.
+	for (auto &guard : gstate.prenest_guards) {
+		bool carried = false;
+		for (auto &spec : parquet_options.prenest_filters) {
+			for (auto &own : spec.guards) {
+				carried = carried || own == guard;
+			}
+		}
+		if (!carried) {
+			guard->ReportFallback();
+		}
+	}
 	vector<idx_t> group_indexes {gstate.row_group_index};
 	InitializeScan(context, lstate.scan_state, group_indexes);
 	gstate.row_group_index++;

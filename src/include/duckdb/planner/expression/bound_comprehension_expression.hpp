@@ -8,6 +8,7 @@
 #pragma once
 
 #include "duckdb/planner/expression.hpp"
+#include "duckdb/planner/filter/prenest_filter_spec.hpp"
 
 namespace duckdb {
 
@@ -47,6 +48,9 @@ public:
 	//!
 	//! Always a BoundComprehensionExpression when set.
 	unique_ptr<Expression> inner;
+	//! Set on a level formed from a Filter predicate (a binder) when the guard is enabled: the
+	//! same PrenestGuard that now wraps that predicate in the Filter. Shared by copies.
+	shared_ptr<PrenestGuard> guard;
 
 public:
 	//! The deepest level of this comprehension - the one that actually names a list of

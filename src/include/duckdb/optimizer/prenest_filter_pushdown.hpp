@@ -51,6 +51,8 @@ struct PrenestPushdownStats {
 	idx_t refused_list_read_elsewhere = 0;
 	//! comprehensions nothing claimed - dropped, which is always safe
 	idx_t dropped = 0;
+	//! guards armed: Filter predicates the Filter may skip while no reader falls back
+	idx_t guards_armed = 0;
 };
 
 //! Process-global totals. PrenestPushdownStats is one run's worth and is returned by value;
@@ -69,6 +71,7 @@ struct PrenestPushdownTotals {
 	atomic<idx_t> rolled_up {0};
 	atomic<idx_t> refused_list_read_elsewhere {0};
 	atomic<idx_t> dropped {0};
+	atomic<idx_t> guards_armed {0};
 
 	DUCKDB_API void Add(const PrenestPushdownStats &run);
 	DUCKDB_API void Reset();

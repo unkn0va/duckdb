@@ -55,6 +55,7 @@ hash_t BoundComprehensionExpression::Hash() const {
 unique_ptr<Expression> BoundComprehensionExpression::Copy() const {
 	auto copy = make_uniq<BoundComprehensionExpression>(source, predicate ? predicate->Copy() : nullptr,
 	                                                   inner ? inner->Copy() : nullptr);
+	copy->guard = guard;
 	copy->CopyProperties(*this);
 	return std::move(copy);
 }

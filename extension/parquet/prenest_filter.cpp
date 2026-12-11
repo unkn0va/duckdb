@@ -135,6 +135,7 @@ unique_ptr<PrenestFilter> PrenestFilter::FromSpec(const PrenestFilterSpec &spec)
 	// conditions are compiled into the same shape by Bind()
 	result->raw_conditions = spec.conditions;
 	result->injected_predicate = spec.predicate;
+	result->guards = spec.guards;
 	return result;
 }
 
@@ -310,6 +311,10 @@ idx_t PrenestFilter::Apply(Vector &element_vector, idx_t count, SelectionVector 
 	PrenestStats::Get().predicate_elements += count;
 	ListStats().predicate_elements += count;
 
+	apply_calls++;
+	if (debug_fail_after > 0 && apply_calls > debug_fail_after) {
+		disabled = true;
+	}
 	if (!disabled) {
 		auto &entries = StructVector::GetEntries(element_vector);
 		if (entries.size() == element_chunk.ColumnCount()) {
@@ -336,7 +341,11 @@ idx_t PrenestFilter::Apply(Vector &element_vector, idx_t count, SelectionVector 
 		}
 	}
 
-	// keep everything
+	// keep everything - so the Filter above has to evaluate these rows after all, and must be
+	// told before they leave this reader
+	for (auto &guard : guards) {
+		guard->ReportFallback();
+	}
 	for (idx_t i = 0; i < count; i++) {
 		sel.set_index(i, i);
 		keep[i] = true;

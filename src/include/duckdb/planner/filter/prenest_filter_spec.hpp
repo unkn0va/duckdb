@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include "duckdb/common/atomic.hpp"
 #include "duckdb/common/enums/expression_type.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/string.hpp"
@@ -22,6 +23,34 @@ namespace duckdb {
 
 class Deserializer;
 class Serializer;
+
+//! Lets the Filter above an UNNEST skip a predicate that the readers have already applied.
+//!
+//! The optimizer keeps that predicate in the Filter (so a reader that cannot apply it costs
+//! performance, never correctness) but wraps it as
+//!     CASE WHEN __internal_prenest_guard() THEN true ELSE <predicate> END
+//! and the guard function returns Holds(). It holds only when
+//!   - `armed`: the comprehension formed from the predicate became a PrenestFilterSpec at the
+//!     scan, i.e. the readers were asked to apply it; and
+//!   - not `fallback`: no reader has emitted rows of that list without applying it.
+//!
+//! `fallback` is sticky and is set by the reader thread before it returns any row that was not
+//! filtered. The Filter evaluates a chunk in the same thread that produced it (the optimizer only
+//! pairs a Filter with a scan through Filters, Projections and UNNESTs, all streaming operators
+//! of one pipeline), so by program order that thread sees the flag before such a row reaches the
+//! Filter. Another thread may see it late or early - early only costs an evaluation, and late is
+//! harmless because its own rows came from its own reader, which did filter them.
+struct PrenestGuard {
+	atomic<bool> armed {false};
+	atomic<bool> fallback {false};
+
+	bool Holds() const {
+		return armed.load(std::memory_order_relaxed) && !fallback.load(std::memory_order_relaxed);
+	}
+	void ReportFallback() {
+		fallback.store(true, std::memory_order_relaxed);
+	}
+};
 
 //! One "<field> <cmp> <literal>" term of the `parquet_prenest_filter` setting. The literal
 //! stays a string here - the reader casts it to the field's real type once it knows the element
@@ -62,6 +91,10 @@ struct PrenestFilterSpec {
 	//! Null when the predicate came from the `parquet_prenest_filter` setting, which is a
 	//! string; the reader compiles that into the same shape in PrenestFilter::Bind.
 	shared_ptr<Expression> predicate;
+	//! The guards of the Filter predicates this spec was formed from (see PrenestGuard). A reader
+	//! that ends up not applying the spec reports it to every one of them. Not serialized: after a
+	//! plan round trip the guard functions have no state either, so their Filters evaluate as usual.
+	vector<shared_ptr<PrenestGuard>> guards;
 
 	bool empty() const {
 		return conditions.empty() && !predicate;

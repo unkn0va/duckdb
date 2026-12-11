@@ -87,6 +87,9 @@ struct PrenestReaderPlan {
 	vector<PrenestFilterSpec> specs;
 	//! that node's path -> index into `specs`
 	case_insensitive_map_t<idx_t> by_path;
+	//! paths whose list reader actually got a PrenestFilter, filled in while the reader tree is
+	//! built; a spec whose path is missing here was not applied by this reader
+	mutable case_insensitive_set_t installed;
 	//! false when the predicate came from the setting, in which case an unprojected predicate
 	//! field is a user error rather than something to silently decline
 	bool from_injection = false;
@@ -165,6 +168,15 @@ private:
 	//! set when the predicate threw: every element is kept from then on, and the Filter above
 	//! the UNNEST - which was never relieved of this predicate - does the work instead
 	bool disabled = false;
+	//! the spec's guards (see PrenestGuard): told whenever elements are kept unfiltered
+	vector<shared_ptr<PrenestGuard>> guards;
+
+public:
+	//! PROBE (tests): after this many Apply calls, behave as if the predicate threw. 0 = never.
+	idx_t debug_fail_after = 0;
+
+private:
+	idx_t apply_calls = 0;
 };
 
 } // namespace duckdb

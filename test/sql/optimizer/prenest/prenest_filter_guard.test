@@ -1,0 +1,263 @@
+# name: test/sql/optimizer/prenest/prenest_filter_guard.test
+# description: The Filter above the UNNEST skips a pushed predicate only while every reader applied it
+# group: [prenest]
+
+# The optimizer keeps each pushed predicate in its Filter, wrapped as
+#   CASE WHEN __internal_prenest_guard() THEN true ELSE <predicate> END
+# and the physical FILTER ("Pre-nest Guarded" in EXPLAIN) leaves that conjunct out of the chunk while
+# the guard holds.
+# The guard holds once the predicate became a spec at the scan (armed) and as long as no reader has
+# emitted rows of that list without applying it (fallback). Each case below compares the answer to the
+# same query with the pass off, in both directions with EXCEPT ALL. The fallback cases are the ones that
+# matter: there the guard is armed, a reader does not apply the spec, and only the Filter's own
+# evaluation keeps the answer right.
+#
+# Verification is off, as in the other prenest tests: enable_verification re-runs the statement with the
+# optimizer disabled, and its serializer round trip drops the spec.
+
+require parquet
+
+statement ok
+PRAGMA disable_verification
+
+statement ok
+COPY (SELECT i AS id, [{'q': (i + j) % 7, 's': 'v' || ((i * j) % 5)::VARCHAR} FOR j IN range(5)] AS l
+      FROM range(200) t(i)) TO '__TEST_DIR__/prenest_guard_g1.parquet' (FORMAT parquet)
+
+#
+# 1. the plain case: armed, applied by every reader, skipped by the Filter
+#
+
+statement ok
+SET parquet_prenest_auto=false
+
+statement ok
+CREATE TABLE g1_off AS SELECT id, e.q, e.s FROM (SELECT id, unnest(l) AS e FROM '__TEST_DIR__/prenest_guard_g1.parquet') WHERE e.q < 3
+
+statement ok
+SET parquet_prenest_auto=true
+
+statement ok
+SELECT parquet_prenest_stat('reset')
+
+statement ok
+CREATE TABLE g1_on AS SELECT id, e.q, e.s FROM (SELECT id, unnest(l) AS e FROM '__TEST_DIR__/prenest_guard_g1.parquet') WHERE e.q < 3
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM g1_on EXCEPT ALL SELECT * FROM g1_off)),
+       (SELECT count(*) FROM (SELECT * FROM g1_off EXCEPT ALL SELECT * FROM g1_on))
+----
+0	0
+
+query I
+SELECT parquet_prenest_stat('opt:guards_armed')
+----
+1
+
+# the elements the reader kept are exactly the answer's rows
+query I
+SELECT parquet_prenest_stat('elements_appended') = (SELECT count(*) FROM g1_off)
+----
+true
+
+query II
+EXPLAIN SELECT id, e.q FROM (SELECT id, unnest(l) AS e FROM '__TEST_DIR__/prenest_guard_g1.parquet') WHERE e.q < 3
+----
+physical_plan	<REGEX>:.*Pre-nest Guarded.*
+
+# a string predicate, the case where the second evaluation costs the most
+statement ok
+SET parquet_prenest_auto=false
+
+statement ok
+CREATE TABLE g1s_off AS SELECT id, e.q, e.s FROM (SELECT id, unnest(l) AS e FROM '__TEST_DIR__/prenest_guard_g1.parquet') WHERE e.s < 'v2'
+
+statement ok
+SET parquet_prenest_auto=true
+
+statement ok
+CREATE TABLE g1s_on AS SELECT id, e.q, e.s FROM (SELECT id, unnest(l) AS e FROM '__TEST_DIR__/prenest_guard_g1.parquet') WHERE e.s < 'v2'
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM g1s_on EXCEPT ALL SELECT * FROM g1s_off)),
+       (SELECT count(*) FROM (SELECT * FROM g1s_off EXCEPT ALL SELECT * FROM g1s_on))
+----
+0	0
+
+# a guarded conjunct next to one that is not: the element is compared with its own row's id, which no
+# single element can decide, so that conjunct stays a plain one in the same Filter and is still evaluated
+statement ok
+SET parquet_prenest_auto=false
+
+statement ok
+CREATE TABLE g1m_off AS SELECT id, e.q, e.s FROM (SELECT id, unnest(l) AS e FROM '__TEST_DIR__/prenest_guard_g1.parquet') WHERE e.q < 3 AND e.q < id % 3
+
+statement ok
+SET parquet_prenest_auto=true
+
+statement ok
+CREATE TABLE g1m_on AS SELECT id, e.q, e.s FROM (SELECT id, unnest(l) AS e FROM '__TEST_DIR__/prenest_guard_g1.parquet') WHERE e.q < 3 AND e.q < id % 3
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM g1m_on EXCEPT ALL SELECT * FROM g1m_off)),
+       (SELECT count(*) FROM (SELECT * FROM g1m_off EXCEPT ALL SELECT * FROM g1m_on))
+----
+0	0
+
+# the plain conjunct really removes rows here
+query I
+SELECT (SELECT count(*) FROM g1m_off) < (SELECT count(*) FROM g1_off)
+----
+true
+
+query II
+EXPLAIN SELECT id, e.q FROM (SELECT id, unnest(l) AS e FROM '__TEST_DIR__/prenest_guard_g1.parquet') WHERE e.q < 3 AND e.q < id % 3
+----
+physical_plan	<REGEX>:.*Pre-nest Guarded.*
+
+# with the guard switched off the Filter holds the bare predicate again
+statement ok
+SET parquet_prenest_guard=false
+
+query II
+EXPLAIN SELECT id, e.q FROM (SELECT id, unnest(l) AS e FROM '__TEST_DIR__/prenest_guard_g1.parquet') WHERE e.q < 3
+----
+physical_plan	<!REGEX>:.*Pre-nest Guarded.*
+
+statement ok
+CREATE TABLE g1_noguard AS SELECT id, e.q, e.s FROM (SELECT id, unnest(l) AS e FROM '__TEST_DIR__/prenest_guard_g1.parquet') WHERE e.q < 3
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM g1_noguard EXCEPT ALL SELECT * FROM g1_off)),
+       (SELECT count(*) FROM (SELECT * FROM g1_off EXCEPT ALL SELECT * FROM g1_noguard))
+----
+0	0
+
+statement ok
+SET parquet_prenest_guard=true
+
+#
+# 2. fallback while building the reader: armed, but the reader does not install the filter
+#
+# parquet_prenest_debug_refuse makes the reader of a matching file drop the filter at the point where a
+# real refusal (path absent or ambiguous in that file, Bind or remap refused) drops it.
+
+statement ok
+SET parquet_prenest_debug_refuse='prenest_guard_g1'
+
+statement ok
+SELECT parquet_prenest_stat('reset')
+
+statement ok
+CREATE TABLE ref_on AS SELECT id, e.q, e.s FROM (SELECT id, unnest(l) AS e FROM '__TEST_DIR__/prenest_guard_g1.parquet') WHERE e.q < 3
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM ref_on EXCEPT ALL SELECT * FROM g1_off)),
+       (SELECT count(*) FROM (SELECT * FROM g1_off EXCEPT ALL SELECT * FROM ref_on))
+----
+0	0
+
+# the guard was armed and the reader filtered nothing - only its fallback report made the Filter evaluate
+query II
+SELECT parquet_prenest_stat('opt:guards_armed'), parquet_prenest_stat('elements_appended')
+----
+1	0
+
+statement ok
+SET parquet_prenest_debug_refuse=''
+
+#
+# 3. one scan, two files: one reader applies the spec, the other refuses it
+#
+
+statement ok
+COPY (SELECT * FROM '__TEST_DIR__/prenest_guard_g1.parquet' WHERE id < 100) TO '__TEST_DIR__/prenest_guard_mix_a.parquet' (FORMAT parquet)
+
+statement ok
+COPY (SELECT * FROM '__TEST_DIR__/prenest_guard_g1.parquet' WHERE id >= 100) TO '__TEST_DIR__/prenest_guard_mix_b.parquet' (FORMAT parquet)
+
+statement ok
+SET parquet_prenest_debug_refuse='prenest_guard_mix_b'
+
+statement ok
+SELECT parquet_prenest_stat('reset')
+
+statement ok
+CREATE TABLE mix_on AS SELECT id, e.q, e.s FROM (SELECT id, unnest(l) AS e FROM '__TEST_DIR__/prenest_guard_mix_*.parquet') WHERE e.q < 3
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mix_on EXCEPT ALL SELECT * FROM g1_off)),
+       (SELECT count(*) FROM (SELECT * FROM g1_off EXCEPT ALL SELECT * FROM mix_on))
+----
+0	0
+
+# file a was filtered in the reader, file b was not
+query I
+SELECT parquet_prenest_stat('elements_appended') = (SELECT count(*) FROM g1_off WHERE id < 100)
+----
+true
+
+statement ok
+SET parquet_prenest_debug_refuse=''
+
+#
+# 3b. fallback part-way through a read: the filter gives up after some batches
+#
+
+statement ok
+COPY (SELECT i AS id, [{'q': (i + j) % 7, 's': 'v' || ((i * j) % 5)::VARCHAR} FOR j IN range(5)] AS l
+      FROM range(20000) t(i)) TO '__TEST_DIR__/prenest_guard_g2.parquet' (FORMAT parquet)
+
+statement ok
+SET parquet_prenest_auto=false
+
+statement ok
+CREATE TABLE g2_off AS SELECT id, e.q, e.s FROM (SELECT id, unnest(l) AS e FROM '__TEST_DIR__/prenest_guard_g2.parquet') WHERE e.q < 3
+
+statement ok
+SET parquet_prenest_auto=true
+
+statement ok
+SET parquet_prenest_debug_fail_after=5
+
+statement ok
+SELECT parquet_prenest_stat('reset')
+
+statement ok
+CREATE TABLE late_on AS SELECT id, e.q, e.s FROM (SELECT id, unnest(l) AS e FROM '__TEST_DIR__/prenest_guard_g2.parquet') WHERE e.q < 3
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM late_on EXCEPT ALL SELECT * FROM g2_off)),
+       (SELECT count(*) FROM (SELECT * FROM g2_off EXCEPT ALL SELECT * FROM late_on))
+----
+0	0
+
+# the filter dropped elements before it gave up and kept every element after: more appended than the
+# answer has rows, fewer than the list has elements
+query II
+SELECT parquet_prenest_stat('elements_appended') > (SELECT count(*) FROM g2_off),
+       parquet_prenest_stat('elements_appended') < 100000
+----
+true	true
+
+statement ok
+SET parquet_prenest_debug_fail_after=0
+
+#
+# 4. a predicate whose comprehension does not become a spec keeps no guard
+#
+
+# the list itself is also selected, so dropping its elements would be visible: the spec is refused
+query II
+EXPLAIN SELECT id, l, e.q FROM (SELECT id, l, unnest(l) AS e FROM '__TEST_DIR__/prenest_guard_g1.parquet') WHERE e.q < 3
+----
+physical_plan	<!REGEX>:.*Pre-nest Guarded.*
+
+#
+# 5. called by name there is no guard, so it never holds
+#
+
+query I
+SELECT __internal_prenest_guard()
+----
+false
