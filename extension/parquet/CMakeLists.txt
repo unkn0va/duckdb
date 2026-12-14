@@ -34,6 +34,7 @@ set(PARQUET_EXTENSION_FILES
     parquet_writer.cpp
     parquet_shredding.cpp
     parquet_column_schema.cpp
+    prenest_filter.cpp
     parquet_geometry.cpp
     parquet_int96.cpp
     serialize_parquet.cpp
