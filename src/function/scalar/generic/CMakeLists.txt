@@ -8,7 +8,8 @@ add_library_unity(
   has_error.cpp
   hash.cpp
   invoke.cpp
-  try_rethrow.cpp)
+  try_rethrow.cpp
+  prenest_guard.cpp)
 
 set(ALL_OBJECT_FILES
     ${ALL_OBJECT_FILES} $<TARGET_OBJECTS:duckdb_func_generic_main>
