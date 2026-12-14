@@ -235,6 +235,17 @@ static unique_ptr<GlobalTableFunctionState> ReadSingleParquetFileInitGlobal(Clie
 	if (file_input.filter_global_indices) {
 		reader.filter_global_indices = *file_input.filter_global_indices;
 	}
+	if (file_input.prenest_filters) {
+		// PROBE: the element-level pre-nest predicates of the scan - applied as the readers of each row group are
+		// built (ParquetReader::InitializeScan). The guards are kept in the state as well, so that a reader that
+		// does not carry them reports a fallback before it reads a row (ParquetReader::TryInitializeScan)
+		reader.parquet_options.prenest_filters = *file_input.prenest_filters;
+		for (auto &spec : *file_input.prenest_filters) {
+			for (auto &guard : spec.guards) {
+				result->state.prenest_guards.push_back(guard);
+			}
+		}
+	}
 	if (file_input.expression_map) {
 		// our caller could not express some of its filters in the types this file stores its columns as - the
 		// reader evaluates these expressions on them first, and applies the filters to the result
@@ -597,6 +608,8 @@ TableFunctionMultiFileSettings ParquetScanFunction::GetMultiFileSettings() {
 	// the order the filters are best applied in is learned while reading, and carries over to the next file
 	settings.reuses_local_state = true;
 	settings.reports_bytes_scanned = true;
+	// PROBE: every file's reader takes the pre-nest predicates of the scan (ReadSingleParquetFileInitGlobal)
+	settings.supports_prenest_filter = true;
 	return settings;
 }
 

@@ -1,3 +1,4 @@
+#include "duckdb/planner/filter/prenest_filter_spec.hpp"
 #include "parquet_multi_file_info.hpp"
 #include "duckdb/common/multi_file/table_function_multi_file.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -419,6 +420,38 @@ unique_ptr<TableFunctionData> ParquetMultiFileInfo::InitializeBindData(MultiFile
 	return std::move(result);
 }
 
+bool ParquetMultiFileInfo::TrySetPrenestFilter(MultiFileBindData &multi_file_data,
+                                              const vector<PrenestFilterSpec> &specs) {
+	if (!multi_file_data.bind_data) {
+		return false;
+	}
+	auto &bind_data = multi_file_data.bind_data->Cast<ParquetReadBindData>();
+	bind_data.GetParquetOptions().prenest_filters = specs;
+	// Readers opened while binding predate the optimizer but are reused for scanning,
+	// so they carry their own stale copy of the options - refresh those as well.
+	if (multi_file_data.initial_reader) {
+		multi_file_data.initial_reader->Cast<ParquetReader>().parquet_options.prenest_filters = specs;
+	}
+	for (auto &union_data_p : multi_file_data.union_readers) {
+		if (!union_data_p) {
+			continue;
+		}
+		auto &union_data = union_data_p->Cast<ParquetUnionData>();
+		union_data.options.prenest_filters = specs;
+		if (union_data.reader) {
+			union_data.reader->Cast<ParquetReader>().parquet_options.prenest_filters = specs;
+		}
+	}
+	return true;
+}
+
+vector<PrenestFilterSpec> ParquetMultiFileInfo::GetPrenestFilters(const MultiFileBindData &multi_file_data) const {
+	if (!multi_file_data.bind_data) {
+		return vector<PrenestFilterSpec>();
+	}
+	return multi_file_data.bind_data->Cast<ParquetReadBindData>().GetParquetOptions().prenest_filters;
+}
+
 void ParquetMultiFileInfo::GetBindInfo(const TableFunctionData &bind_data_p, BindInfo &info) {
 	auto &bind_data = bind_data_p.Cast<ParquetReadBindData>();
 	auto &parquet_options = bind_data.GetParquetOptions();
@@ -558,9 +591,19 @@ shared_ptr<BaseUnionData> ParquetReader::GetUnionData(idx_t file_idx) {
 	return std::move(result);
 }
 
-unique_ptr<GlobalTableFunctionState> ParquetMultiFileInfo::InitializeGlobalState(ClientContext &, MultiFileBindData &,
+unique_ptr<GlobalTableFunctionState> ParquetMultiFileInfo::InitializeGlobalState(ClientContext &,
+                                                                                 MultiFileBindData &multi_file_data,
                                                                                  MultiFileGlobalState &global_state) {
-	return make_uniq<ParquetReadGlobalState>(global_state.op);
+	auto result = make_uniq<ParquetReadGlobalState>(global_state.op);
+	if (multi_file_data.bind_data) {
+		auto &bind_data = multi_file_data.bind_data->Cast<ParquetReadBindData>();
+		for (auto &spec : bind_data.GetParquetOptions().prenest_filters) {
+			for (auto &guard : spec.guards) {
+				result->prenest_guards.push_back(guard);
+			}
+		}
+	}
+	return std::move(result);
 }
 
 unique_ptr<LocalTableFunctionState> ParquetMultiFileInfo::InitializeLocalState(ClientContext &,
@@ -576,7 +619,21 @@ bool ParquetReader::TryInitializeScan(ClientContext &context, GlobalTableFunctio
 		// scanned all row groups in this file
 		return false;
 	}
-	// The current reader has rowgroups left to be scanned
+	// The current reader has rowgroups left to be scanned.
+	// A guard only holds while every reader applies its predicate, so a reader that was never handed
+	// the spec (whatever path created it) must report that itself, before it reads a row. Whether a
+	// reader that does carry the spec also applied it is decided in CreateReader.
+	for (auto &guard : gstate.prenest_guards) {
+		bool carried = false;
+		for (auto &spec : parquet_options.prenest_filters) {
+			for (auto &own : spec.guards) {
+				carried = carried || own == guard;
+			}
+		}
+		if (!carried) {
+			guard->ReportFallback();
+		}
+	}
 	lstate.group_index = gstate.row_group_index;
 	gstate.row_group_index++;
 	return true;

@@ -64,6 +64,9 @@ struct ParquetReadGlobalState : public GlobalTableFunctionState {
 	atomic<idx_t> bytes_scanned_unreported {0};
 	//! Total considered, across all scan states
 	atomic<idx_t> total_row_groups_to_scan {0};
+	//! Every PrenestGuard the optimizer attached to this scan's specs. A reader that does not
+	//! carry one of them in its own specs cannot have applied it (see TryInitializeScan).
+	vector<shared_ptr<PrenestGuard>> prenest_guards;
 };
 
 struct ParquetReadLocalState : public LocalTableFunctionState {
@@ -109,6 +112,10 @@ struct ParquetMultiFileInfo : MultiFileReaderInterface {
 	void GetVirtualColumns(ClientContext &context, MultiFileBindData &bind_data, virtual_column_map_t &result) override;
 	unique_ptr<MultiFileReaderInterface> Copy() override;
 	FileGlobInput GetGlobInput() override;
+	//! PROBE: store the automatically extracted pre-nest predicates on the parquet options
+	bool TrySetPrenestFilter(MultiFileBindData &bind_data, const vector<PrenestFilterSpec> &specs) override;
+	//! PROBE: hand them back so EXPLAIN can show what reached the scan
+	vector<PrenestFilterSpec> GetPrenestFilters(const MultiFileBindData &bind_data) const override;
 };
 
 class ParquetScanFunction {
