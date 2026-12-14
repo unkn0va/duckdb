@@ -38,6 +38,7 @@
 #include "parquet_file_metadata_cache.hpp"
 #include "parquet_rle_bp_decoder.hpp"
 #include "parquet_types.h"
+#include "prenest_filter.hpp"
 #include "resizable_buffer.hpp"
 #include "duckdb/execution/adaptive_filter.hpp"
 #include "duckdb/common/column_index.hpp"
@@ -329,6 +330,11 @@ struct ParquetOptions {
 	bool RepairsInvalidUTF8() const {
 		return utf8_validation_option != StringColumnReader::Utf8ValidationOption::STRICT_UTF8;
 	}
+	//! PROBE: element-level pre-nest predicates handed down from the bind phase, at most
+	//! one per LIST column of this scan. (see below) While empty the readers fall back to the
+	//! `parquet_prenest_filter` setting, i.e. behaviour is unchanged. Serialized with the
+	//! options (parquet.json), so the spec survives a plan round-trip; its guards do not.
+	vector<PrenestFilterSpec> prenest_filters;
 };
 
 struct ParquetOptionsSerialization {
@@ -494,11 +500,18 @@ private:
 	ParquetColumnSchema ParseSchemaRecursive(idx_t depth, idx_t max_define, idx_t max_repeat, idx_t &next_schema_idx,
 	                                         idx_t &next_file_idx, ClientContext &context);
 
+	//! `path` is the root-relative path of `schema` in the pre-nest spelling (see PrenestChildPath), and
+	//! `prenest` the pre-nest specs resolved against this file; a LIST node whose path has a spec gets its filter
 	unique_ptr<ColumnReader> CreateReaderRecursive(ClientContext &context, const ColumnIndex &index,
-	                                               const ParquetColumnSchema &schema) const;
+	                                               const ParquetColumnSchema &schema, const string &path,
+	                                               const PrenestReaderPlan &prenest) const;
 	//! A reader that only assembles the selected sub-fields of a nested column (nullptr if not applicable)
 	unique_ptr<ColumnReader> TryCreateWideningReader(ClientContext &context, const ColumnIndex &index,
-	                                                 const ParquetColumnSchema &schema) const;
+	                                                 const ParquetColumnSchema &schema, const string &path,
+	                                                 const PrenestReaderPlan &prenest) const;
+	//! PROBE: resolve the pre-nest specs of this scan (or the parquet_prenest_filter setting)
+	//! against this file's schema, before any reader of a scan state is built.
+	PrenestReaderPlan BuildPrenestPlan(ClientContext &context) const;
 	const duckdb_parquet::RowGroup &GetGroup(ParquetReaderScanState &state);
 	uint64_t GetGroupCompressedSize(ParquetReaderScanState &state);
 	idx_t GetGroupOffset(ParquetReaderScanState &state);

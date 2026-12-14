@@ -45,6 +45,7 @@ unique_ptr<ParquetColumnSchema> WideningColumnReader::NarrowSchema(const Parquet
 		});
 		vector<ParquetColumnSchema> children;
 		child_list_t<LogicalType> child_types;
+		vector<idx_t> narrowed_from;
 		for (idx_t i = 0; i < selected.size(); i++) {
 			auto child_idx = selected[i].get().GetPrimaryIndex();
 			if (i > 0 && selected[i - 1].get().GetPrimaryIndex() == child_idx) {
@@ -56,9 +57,13 @@ unique_ptr<ParquetColumnSchema> WideningColumnReader::NarrowSchema(const Parquet
 			}
 			child_types.emplace_back(StructType::GetChildName(schema.type, child_idx), child->type);
 			children.push_back(std::move(*child));
+			narrowed_from.push_back(child_idx);
 		}
 		result->type = LogicalType::STRUCT(std::move(child_types));
 		result->children = std::move(children);
+		// PROBE: a pre-nest predicate is bound against the full element struct and re-pointed at this one
+		result->narrowed_from = std::move(narrowed_from);
+		result->full_type = schema.type;
 		return result;
 	}
 	case LogicalTypeId::LIST: {
