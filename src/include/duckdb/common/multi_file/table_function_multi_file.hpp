@@ -12,6 +12,7 @@
 #include "duckdb/common/multi_file/multi_file_function.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/once_flag.hpp"
+#include "duckdb/planner/filter/prenest_filter_spec.hpp"
 
 namespace duckdb {
 
@@ -90,6 +91,9 @@ struct TableFunctionFileInitInput {
 	optional_idx file_index;
 	//! (Optional) The scan's file list. Use GetFileCount for a bounded count without expanding every file
 	optional_ptr<const MultiFileList> file_list;
+	//! PROBE: (Optional) the element-level pre-nest predicates of the scan, one per LIST column - only passed to
+	//! functions that declare "supports_prenest_filter", which must then apply them to every file they read
+	optional_ptr<const vector<PrenestFilterSpec>> prenest_filters;
 
 	//! The multi-file input of an initialization - an empty one when the function is not read as part of a
 	//! multi-file scan
@@ -170,10 +174,14 @@ struct TableFunctionMultiFileData : public TableFunctionData {
 		return !options.expected_names.empty();
 	}
 
+	//! PROBE: the element-level pre-nest predicates handed to this scan by the optimizer (see TrySetPrenestFilter)
+	vector<PrenestFilterSpec> prenest_filters;
+
 	unique_ptr<FunctionData> Copy() const override {
 		auto result = make_uniq<TableFunctionMultiFileData>();
 		result->options = options;
 		result->cardinality = cardinality;
+		result->prenest_filters = prenest_filters;
 		return std::move(result);
 	}
 };
@@ -211,6 +219,10 @@ struct TableFunctionMultiFileSettings {
 	bool supports_cast_map = false;
 	//! Whether the function counts the bytes it scans, reported as operator.bytes_scanned of the scan
 	bool reports_bytes_scanned = false;
+	//! PROBE: whether the function applies element-level pre-nest predicates (TableFunctionFileInitInput::
+	//! prenest_filters) to every file it reads. Only then does the scan accept them - a function that ignored them
+	//! would leave the Filters that skip those predicates (see PrenestGuard) with unfiltered rows
+	bool supports_prenest_filter = false;
 };
 
 //! The function info of a multi-file wrapper - holds the single-file function that is wrapped
@@ -306,6 +318,8 @@ public:
 	//! The operator and file list of the scan this file is read for
 	optional_ptr<const PhysicalOperator> scan_op;
 	optional_ptr<const MultiFileList> scan_file_list;
+	//! PROBE: the pre-nest predicates of the scan this file is read for (if any)
+	optional_ptr<const vector<PrenestFilterSpec>> scan_prenest_filters;
 
 public:
 	//! The state of the wrapped function for this file, if it has been initialized
@@ -439,6 +453,9 @@ public:
 	                                          idx_t file_count) override;
 	unique_ptr<MultiFileReaderInterface> Copy() override;
 	FileGlobInput GetGlobInput() override;
+	//! PROBE: accepted only when the wrapped function declares "supports_prenest_filter"
+	bool TrySetPrenestFilter(MultiFileBindData &bind_data, const vector<PrenestFilterSpec> &specs) override;
+	vector<PrenestFilterSpec> GetPrenestFilters(const MultiFileBindData &bind_data) const override;
 
 private:
 	//! Parse a named parameter of the wrapped function - returns false if the function has no such parameter

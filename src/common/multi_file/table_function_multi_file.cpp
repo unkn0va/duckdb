@@ -32,6 +32,8 @@ public:
 	//! reports identically and the profiler does not sum, so it is never cleared. "bytes scanned" is handed over
 	//! like "scanned"
 	mutex metrics_lock;
+	//! PROBE: the pre-nest predicates of the scan, handed to every file it reads
+	vector<PrenestFilterSpec> prenest_filters;
 	idx_t collected_scanned = 0;
 	idx_t collected_total = 0;
 	idx_t collected_bytes_scanned = 0;
@@ -277,6 +279,9 @@ TableFunctionInitInput TableFunctionFileReader::GetInitInput(TableFunctionFileIn
 	if (!cast_map.empty()) {
 		file_input.cast_map = cast_map;
 	}
+	if (scan_prenest_filters && !scan_prenest_filters->empty()) {
+		file_input.prenest_filters = scan_prenest_filters;
+	}
 	input.multi_file_input = file_input;
 	return input;
 }
@@ -295,6 +300,7 @@ void TableFunctionFileReader::SetScanState(GlobalTableFunctionState &gstate) {
 	auto &scan_state = gstate.Cast<TableFunctionMultiFileGlobalState>();
 	scan_op = scan_state.op;
 	scan_file_list = scan_state.file_list;
+	scan_prenest_filters = scan_state.prenest_filters;
 }
 
 void TableFunctionFileReader::InitializeFunctionState(ClientContext &context) {
@@ -443,6 +449,22 @@ unique_ptr<MultiFileReaderInterface> TableFunctionMultiFileWrapper::Copy() {
 
 FileGlobInput TableFunctionMultiFileWrapper::GetGlobInput() {
 	return settings.glob_input;
+}
+
+bool TableFunctionMultiFileWrapper::TrySetPrenestFilter(MultiFileBindData &bind_data,
+                                                        const vector<PrenestFilterSpec> &specs) {
+	if (!settings.supports_prenest_filter || !bind_data.bind_data) {
+		return false;
+	}
+	bind_data.bind_data->Cast<TableFunctionMultiFileData>().prenest_filters = specs;
+	return true;
+}
+
+vector<PrenestFilterSpec> TableFunctionMultiFileWrapper::GetPrenestFilters(const MultiFileBindData &bind_data) const {
+	if (!bind_data.bind_data) {
+		return vector<PrenestFilterSpec>();
+	}
+	return bind_data.bind_data->Cast<TableFunctionMultiFileData>().prenest_filters;
 }
 
 void TableFunctionMultiFileWrapper::InitializeFileOptions(MultiFileOptions &file_options) {
@@ -675,10 +697,14 @@ void TableFunctionMultiFileWrapper::BindReader(ClientContext &context, vector<Lo
 }
 
 unique_ptr<GlobalTableFunctionState>
-TableFunctionMultiFileWrapper::InitializeGlobalState(ClientContext &, MultiFileBindData &,
+TableFunctionMultiFileWrapper::InitializeGlobalState(ClientContext &, MultiFileBindData &bind_data,
                                                      MultiFileGlobalState &global_state) {
 	auto result = make_uniq<TableFunctionMultiFileGlobalState>(global_state.file_list);
 	result->op = global_state.op;
+	if (bind_data.bind_data) {
+		// every file of the scan is initialized through this state (SetScanState), whichever reader reads it
+		result->prenest_filters = bind_data.bind_data->Cast<TableFunctionMultiFileData>().prenest_filters;
+	}
 	return std::move(result);
 }
 
